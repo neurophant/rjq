@@ -1,2 +1,4 @@
 target
-Cargo.lock
+.punchtape/
+AGENTS.md
+MODERNIZATION.md

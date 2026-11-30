@@ -1,7 +1,6 @@
-extern crate rjq;
-
-use std::time::Duration;
 use std::thread::sleep;
+use std::time::Duration;
+
 use rjq::Queue;
 
 fn main() {

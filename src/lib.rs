@@ -1,13 +1,18 @@
 //! Redis job queue and worker crate.
 //!
+//! A job is a list of string arguments stored in Redis under a random UUID.
+//! Enqueue it with [`Queue::enqueue`], run it on a worker thread with
+//! [`Queue::work`], and read its [`Status`] and result back. The queue is
+//! synchronous and starts one thread per job; the README states what it does
+//! and does not guarantee.
+//!
 //! # Enqueue jobs
 //!
-//! ```rust,ignore
-//! extern crate rjq;
-//!
-//! use std::time::Duration;
+//! ```rust,no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::thread::sleep;
-//! use rjq::{Queue, Status};
+//! use std::time::Duration;
+//! use rjq::Queue;
 //!
 //! let queue = Queue::new("redis://localhost/", "rjq");
 //! let mut uuids = Vec::new();
@@ -24,19 +29,20 @@
 //!     let result = queue.result(uuid)?.unwrap();
 //!     println!("{} {:?} {}", uuid, status, result);
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Work on jobs
 //!
-//! ```rust,ignore
-//! extern crate rjq;
-//!
-//! use std::time::Duration;
-//! use std::thread::sleep;
+//! ```rust,no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::error::Error;
+//! use std::thread::sleep;
+//! use std::time::Duration;
 //! use rjq::Queue;
 //!
-//! fn process(uuid: String, _: Vec<String>) -> Result<String, Box<Error>> {
+//! fn process(uuid: String, _: Vec<String>) -> Result<String, Box<dyn Error>> {
 //!     sleep(Duration::from_millis(1000));
 //!     println!("{}", uuid);
 //!     Ok(format!("hi from {}", uuid))
@@ -44,39 +50,35 @@
 //!
 //! let queue = Queue::new("redis://localhost/", "rjq");
 //! queue.work(process, None, Some(60), None, Some(30), Some(false), None)?;
+//! # Ok(())
+//! # }
 //! ```
 
 #![deny(missing_docs)]
 
-#[macro_use]
-extern crate serde_derive;
-extern crate serde;
-extern crate serde_json;
-extern crate redis;
-extern crate uuid;
-
 use std::error::Error;
-use std::thread;
-use std::sync::mpsc::channel;
-use std::time::Duration;
-use std::thread::sleep;
-use std::marker::{Send, Sync};
 use std::sync::Arc;
-use redis::{Commands, Client};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::thread::sleep;
+use std::time::Duration;
+
+use redis::{Client, Commands};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Job status
+/// Status of a job in the queue.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Status {
-    /// Job is queued
+    /// Job is queued and waits for a worker.
     QUEUED,
-    /// Job is running
+    /// Job is being processed by a worker.
     RUNNING,
-    /// Job was lost - timeout exceeded
+    /// Job was not finished within its timeout.
     LOST,
-    /// Job finished successfully
+    /// Job finished successfully.
     FINISHED,
-    /// Job failed
+    /// Job failed: its function returned an error.
     FAILED,
 }
 
@@ -93,13 +95,29 @@ impl Job {
         Job {
             uuid: Uuid::new_v4().to_string(),
             status: Status::QUEUED,
-            args: args,
+            args,
             result: None,
         }
     }
 }
 
-/// Queue
+/// Write `value` under `key` so that the key expires after `seconds`.
+fn set_expiring(
+    conn: &mut redis::Connection,
+    key: &str,
+    value: String,
+    seconds: u64,
+) -> redis::RedisResult<()> {
+    redis::cmd("SET")
+        .arg(key)
+        .arg(value)
+        .arg("EX")
+        .arg(seconds)
+        .query(conn)
+}
+
+/// A job queue living in Redis.
+#[derive(Debug)]
 pub struct Queue {
     /// Redis url
     url: String,
@@ -121,9 +139,9 @@ impl Queue {
     }
 
     /// Delete enqueued jobs
-    pub fn drop(&self) -> Result<(), Box<Error>> {
+    pub fn drop(&self) -> Result<(), Box<dyn Error>> {
         let client = Client::open(self.url.as_str())?;
-        let conn = client.get_connection()?;
+        let mut conn = client.get_connection()?;
 
         let _: () = conn.del(format!("{}:uuids", self.name))?;
 
@@ -138,16 +156,27 @@ impl Queue {
     /// removed
     ///
     /// Returns unique job identifier
-    pub fn enqueue(&self, args: Vec<String>, expire: usize) -> Result<String, Box<Error>> {
+    pub fn enqueue(&self, args: Vec<String>, expire: usize) -> Result<String, Box<dyn Error>> {
         let client = Client::open(self.url.as_str())?;
-        let conn = client.get_connection()?;
+        let mut conn = client.get_connection()?;
 
         let job = Job::new(args);
 
-        let _: () = conn.set_ex(format!("{}:{}", self.name, job.uuid),
-                                serde_json::to_string(&job)?,
-                                expire)?;
-        let _: () = conn.rpush(format!("{}:uuids", self.name), &job.uuid)?;
+        // One transaction, so a job is never stored without being listed, nor listed without
+        // being stored.
+        let _: () = redis::pipe()
+            .atomic()
+            .cmd("SET")
+            .arg(format!("{}:{}", self.name, job.uuid))
+            .arg(serde_json::to_string(&job)?)
+            .arg("EX")
+            .arg(expire as u64)
+            .ignore()
+            .cmd("RPUSH")
+            .arg(format!("{}:uuids", self.name))
+            .arg(&job.uuid)
+            .ignore()
+            .query(&mut conn)?;
 
         Ok(job.uuid)
     }
@@ -156,10 +185,10 @@ impl Queue {
     ///
     /// `uuid` - unique job identifier
     ///
-    /// Returns job status
-    pub fn status(&self, uuid: &str) -> Result<Status, Box<Error>> {
-        let client = redis::Client::open(self.url.as_str())?;
-        let conn = client.get_connection()?;
+    /// Returns job status. A job that expired or never existed is an error.
+    pub fn status(&self, uuid: &str) -> Result<Status, Box<dyn Error>> {
+        let client = Client::open(self.url.as_str())?;
+        let mut conn = client.get_connection()?;
 
         let json: String = conn.get(format!("{}:{}", self.name, uuid))?;
         let job: Job = serde_json::from_str(&json)?;
@@ -184,16 +213,25 @@ impl Queue {
     /// `fall` - panic if job was lost, true by default
     ///
     /// `infinite` - process jobs infinitely, true by default
-    pub fn work<F: Fn(String, Vec<String>) -> Result<String, Box<Error>> + Send + Sync + 'static>
-        (&self,
-         fun: F,
-         wait: Option<usize>,
-         timeout: Option<usize>,
-         freq: Option<usize>,
-         expire: Option<usize>,
-         fall: Option<bool>,
-         infinite: Option<bool>)
-         -> Result<(), Box<Error>> {
+    ///
+    /// # Panics
+    ///
+    /// Panics when a job is lost and `fall` is true, which is the default.
+    // The parameters stay as they are until a configuration struct replaces them; that change
+    // breaks the public API and is not made here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn work<
+        F: Fn(String, Vec<String>) -> Result<String, Box<dyn Error>> + Send + Sync + 'static,
+    >(
+        &self,
+        fun: F,
+        wait: Option<usize>,
+        timeout: Option<usize>,
+        freq: Option<usize>,
+        expire: Option<usize>,
+        fall: Option<bool>,
+        infinite: Option<bool>,
+    ) -> Result<(), Box<dyn Error>> {
         let wait = wait.unwrap_or(10);
         let timeout = timeout.unwrap_or(30);
         let freq = freq.unwrap_or(1);
@@ -201,21 +239,20 @@ impl Queue {
         let fall = fall.unwrap_or(true);
         let infinite = infinite.unwrap_or(true);
 
-        let client = redis::Client::open(self.url.as_str())?;
-        let conn = client.get_connection()?;
+        let client = Client::open(self.url.as_str())?;
+        let mut conn = client.get_connection()?;
 
         let afun = Arc::new(fun);
         let uuids_key = format!("{}:uuids", self.name);
         loop {
-            let uuids: Vec<String> = conn.blpop(&uuids_key, wait)?;
-            if uuids.len() < 2 {
+            let uuids: Option<[String; 2]> = conn.blpop(&uuids_key, wait as f64)?;
+            let Some([_, uuid]) = uuids else {
                 if !infinite {
                     break;
                 }
                 continue;
-            }
+            };
 
-            let uuid = &uuids[1].to_string();
             let key = format!("{}:{}", self.name, uuid);
             let json: String = match conn.get(&key) {
                 Ok(o) => o,
@@ -230,7 +267,12 @@ impl Queue {
             let mut job: Job = serde_json::from_str(&json)?;
 
             job.status = Status::RUNNING;
-            let _: () = conn.set_ex(&key, serde_json::to_string(&job)?, timeout + expire)?;
+            set_expiring(
+                &mut conn,
+                &key,
+                serde_json::to_string(&job)?,
+                (timeout + expire) as u64,
+            )?;
 
             let (tx, rx) = channel();
             let cafun = afun.clone();
@@ -244,6 +286,7 @@ impl Queue {
                 tx.send(r).unwrap_or(())
             });
 
+            let interval = Duration::from_secs(1) / (freq as u32).max(1);
             for _ in 0..(timeout * freq) {
                 let (status, result) = rx.try_recv().unwrap_or((Status::RUNNING, None));
                 job.status = status;
@@ -251,12 +294,12 @@ impl Queue {
                 if job.status != Status::RUNNING {
                     break;
                 }
-                sleep(Duration::from_millis(1000 / freq as u64));
+                sleep(interval);
             }
             if job.status == Status::RUNNING {
                 job.status = Status::LOST;
             }
-            let _: () = conn.set_ex(&key, serde_json::to_string(&job)?, expire)?;
+            set_expiring(&mut conn, &key, serde_json::to_string(&job)?, expire as u64)?;
 
             if fall && job.status == Status::LOST {
                 panic!("LOST");
@@ -274,10 +317,11 @@ impl Queue {
     ///
     /// `uuid` - unique job identifier
     ///
-    /// Returns job result
-    pub fn result(&self, uuid: &str) -> Result<Option<String>, Box<Error>> {
-        let client = redis::Client::open(self.url.as_str())?;
-        let conn = client.get_connection()?;
+    /// Returns job result. A job that expired or never existed is an error; a job without a
+    /// result answers `None`.
+    pub fn result(&self, uuid: &str) -> Result<Option<String>, Box<dyn Error>> {
+        let client = Client::open(self.url.as_str())?;
+        let mut conn = client.get_connection()?;
 
         let json: String = conn.get(format!("{}:{}", self.name, uuid))?;
         let job: Job = serde_json::from_str(&json)?;

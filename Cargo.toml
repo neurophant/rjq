@@ -1,22 +1,18 @@
 [package]
 name = "rjq"
-version = "0.3.0"
-authors = ["Anton Smolin"]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/embali/rjq/"
-homepage = "https://github.com/embali/rjq/"
-documentation = "https://docs.rs/rjq/"
+repository = "https://github.com/neurophant/rjq"
 keywords = ["queue", "fifo", "job", "redis", "worker"]
 categories = ["algorithms", "concurrency", "development-tools"]
-description = """Redis job queue"""
-
-[badges]
-travis-ci = { repository = "embali/rjq" }
+description = "Redis job queue"
+exclude = [".github", "AGENTS.md"]
 
 [dependencies]
-redis = "0.8.0"
-uuid = { version = "0.5.0", features = ["v4"] }
-serde = "1.0.1"
-serde_json = "1.0.0"
-serde_derive = "1.0.1"
+redis = { version = "1.8", default-features = false }
+uuid = { version = "1.29", features = ["v4"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

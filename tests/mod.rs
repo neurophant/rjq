@@ -1,11 +1,36 @@
-#[cfg(test)]
-
-extern crate rjq;
-
-use std::time::Duration;
-use std::thread::sleep;
 use std::error::Error;
-use rjq::{Status, Queue};
+use std::thread::sleep;
+use std::time::Duration;
+
+use rjq::{Queue, Status};
+
+type JobFn = fn(String, Vec<String>) -> Result<String, Box<dyn Error>>;
+
+/// Run one job on the queue: wait for it a second at the most, give it five seconds checked
+/// once a second, keep the result five seconds, and do not panic on a lost job.
+fn process_one(queue: &Queue, fun: JobFn) {
+    queue
+        .work(
+            fun,
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(5),
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+}
+
+fn fn_ok(_: String, _: Vec<String>) -> Result<String, Box<dyn Error>> {
+    sleep(Duration::from_millis(1000));
+    Ok("ok".to_string())
+}
+
+fn fn_err(_: String, _: Vec<String>) -> Result<String, Box<dyn Error>> {
+    sleep(Duration::from_millis(1000));
+    Err(From::from("err"))
+}
 
 #[test]
 fn test_job_queued() {
@@ -14,97 +39,58 @@ fn test_job_queued() {
 
     let uuid = queue.enqueue(vec![], 5).unwrap();
 
-    let status = queue.status(&uuid).unwrap();
-    assert!(status == Status::QUEUED);
+    assert_eq!(queue.status(&uuid).unwrap(), Status::QUEUED);
 }
 
 #[test]
-#[should_panic]
 fn test_job_expired() {
     let queue = Queue::new("redis://localhost/", "test-expired");
     queue.drop().unwrap();
 
     let uuid = queue.enqueue(vec![], 1).unwrap();
+    assert_eq!(queue.status(&uuid).unwrap(), Status::QUEUED);
     sleep(Duration::from_millis(2000));
 
-    queue.status(&uuid).unwrap();
+    // The job was reachable a moment ago, so an error now is its expiry and nothing else.
+    assert!(queue.status(&uuid).is_err());
 }
 
 #[test]
 fn test_job_finished() {
-    fn fn_ok(_: String, _: Vec<String>) -> Result<String, Box<Error>> {
-        sleep(Duration::from_millis(1000));
-        Ok("ok".to_string())
-    }
-
     let queue = Queue::new("redis://localhost/", "test-finished");
     queue.drop().unwrap();
 
     let uuid = queue.enqueue(vec![], 10).unwrap();
-    queue.work(fn_ok,
-              Some(1),
-              Some(5),
-              Some(1),
-              Some(5),
-              Some(false),
-              Some(false))
-        .unwrap();
+    process_one(&queue, fn_ok);
 
-    let status = queue.status(&uuid).unwrap();
-    assert!(status == Status::FINISHED);
+    assert_eq!(queue.status(&uuid).unwrap(), Status::FINISHED);
 }
 
 #[test]
 fn test_job_result() {
-    fn fn_ok(_: String, _: Vec<String>) -> Result<String, Box<Error>> {
-        sleep(Duration::from_millis(1000));
-        Ok("ok".to_string())
-    }
-
     let queue = Queue::new("redis://localhost/", "test-result");
     queue.drop().unwrap();
 
     let uuid = queue.enqueue(vec![], 10).unwrap();
-    queue.work(fn_ok,
-              Some(1),
-              Some(5),
-              Some(1),
-              Some(5),
-              Some(false),
-              Some(false))
-        .unwrap();
+    process_one(&queue, fn_ok);
 
-    let res = queue.result(&uuid).unwrap().unwrap();
-    assert!(res == "ok");
+    assert_eq!(queue.result(&uuid).unwrap().unwrap(), "ok");
 }
 
 #[test]
 fn test_job_failed() {
-    fn fn_err(_: String, _: Vec<String>) -> Result<String, Box<Error>> {
-        sleep(Duration::from_millis(1000));
-        Err(From::from("err"))
-    }
-
     let queue = Queue::new("redis://localhost/", "test-failed");
     queue.drop().unwrap();
 
     let uuid = queue.enqueue(vec![], 10).unwrap();
-    queue.work(fn_err,
-              Some(1),
-              Some(5),
-              Some(1),
-              Some(5),
-              Some(false),
-              Some(false))
-        .unwrap();
+    process_one(&queue, fn_err);
 
-    let status = queue.status(&uuid).unwrap();
-    assert!(status == Status::FAILED);
+    assert_eq!(queue.status(&uuid).unwrap(), Status::FAILED);
 }
 
 #[test]
 fn test_job_lost() {
-    fn fn_ok(_: String, _: Vec<String>) -> Result<String, Box<Error>> {
+    fn fn_slow(_: String, _: Vec<String>) -> Result<String, Box<dyn Error>> {
         sleep(Duration::from_millis(10000));
         Ok("ok".to_string())
     }
@@ -113,15 +99,7 @@ fn test_job_lost() {
     queue.drop().unwrap();
 
     let uuid = queue.enqueue(vec![], 10).unwrap();
-    queue.work(fn_ok,
-              Some(1),
-              Some(5),
-              Some(1),
-              Some(5),
-              Some(false),
-              Some(false))
-        .unwrap();
+    process_one(&queue, fn_slow);
 
-    let status = queue.status(&uuid).unwrap();
-    assert!(status == Status::LOST);
+    assert_eq!(queue.status(&uuid).unwrap(), Status::LOST);
 }
