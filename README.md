@@ -3,6 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/rjq.svg)](https://crates.io/crates/rjq)
 [![CI](https://github.com/neurophant/rjq/actions/workflows/ci.yml/badge.svg)](https://github.com/neurophant/rjq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![built with punchtape](https://punchtape.dev/assets/badge.svg)](https://github.com/neurophant/punchtape)
 
 A simple job queue on Redis: enqueue a job, run it on a worker thread, and
 read its status and result back. The queue is synchronous and starts one

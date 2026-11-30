@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-01
 
 0.3.0 as published does not compile on current Rust. 0.4.0 does, and moves
 the crate to today's toolchain and dependencies. The public API is the same:
